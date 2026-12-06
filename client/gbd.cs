@@ -10,7 +10,7 @@ using System.Text;
 
 static class Gbd
 {
-    const string Version = "1.2.6";
+    const string Version = "1.2.8";
 
     const string Usage =
 "gbd " + Version + " - fast client for Grok Bot Desktop (127.0.0.1 only, token and tray kill switch)\n" +
@@ -18,12 +18,15 @@ static class Gbd
 "Usage:\n" +
 "  gbd status\n" +
 "  gbd open <app|url|uri> [--wait <title>] [--args \"<arguments>\"] [--timeout ms]\n" +
-"  gbd screenshot [--full] [--monitor all|N | --window active | --hwnd <id>] [--max-width N] [--format png|jpg] [--quality 1-100]\n" +
-"  gbd type <text> [--gap ms] [--paste]\n" +
+"  gbd screenshot [--full] [--monitor all|N | --window active | --hwnd <id> | --rect x,y,w,h] [--max-width N] [--format png|jpg] [--quality 1-100]\n" +
+"  gbd type <text> [--gap ms] [--paste] [--hwnd <id>]\n" +
 "  gbd key <combo>\n" +
 "  gbd click <x> <y> [--button left|right|middle] [--double] [--space screen|image]\n" +
 "  gbd move <x> <y> [--space screen|image]\n" +
 "  gbd scroll <dy> [--x N] [--y N]\n" +
+"  gbd drag <x1> <y1> <x2> <y2> [--ms N]\n" +
+"  gbd ui [--hwnd <id>] [--name <text>] [--depth N]\n" +
+"  gbd invoke --name <text> [--hwnd <id>]\n" +
 "  gbd focus <title> | --hwnd <id>\n" +
 "  gbd foreground | windows\n" +
 "  gbd wait --title <text> [--timeout ms] [--foreground] [--gone]\n" +
@@ -32,13 +35,17 @@ static class Gbd
 "  gbd selftest\n" +
 "  gbd version | help\n" +
 "\n" +
-"screenshot: light by default (active window, JPG 60, max 1280 px). --full = all monitors, PNG, real size.\n" +
+"screenshot: light by default (active window, JPG 60, max 1280 px). --full = all monitors, PNG, real size. --rect x,y,w,h = only that screen region (JPG).\n" +
+"scroll: dy in notches, -100 to 100 (positive = down). With --x --y the cursor moves there first; the result says which window is under the cursor.\n" +
+"drag: mouse down at x1,y1, moves to x2,y2 over --ms (default 400, max 10000), mouse up (always released).\n" +
+"ui: control tree of a window (default: the one in front), flat list, max 300 controls, depth 1-12 (default 4); --name keeps only controls whose name contains the text. Never reads control values.\n" +
+"invoke: clicks the enabled control whose name matches (exact first, then partial): Invoke/Toggle/Select, or a click at the center of its rectangle.\n" +
 "open: opens, brings to the front and returns title and hwnd, no screenshot. URLs (https://... or x.com) go to Chrome = new tab.\n" +
 "chrome://, edge://, about: go to the browser (verified Ctrl+T, then the URL). Shortcuts matched by process, not title.\n" +
-"type: Unicode per character, 8 ms apart (--gap 0-50); --paste = clipboard + Ctrl+V, clipboard text restored. Stops with focus_changed.\n" +
+"type: Unicode per character, 8 ms apart (--gap 0-50); --paste = clipboard + Ctrl+V, clipboard text restored. Stops with focus_changed. Optional --hwnd: types nothing if that window is not in front.\n" +
 "batch: stepDelayMs 0 by default (--delay N to change it); '-' reads the JSON from stdin (UTF-8).\n" +
 "From Windows PowerShell 5.1, --b64 or --file avoid quoting problems. The kill switch is checked between steps.\n" +
-"selftest: Chrome on x.com, Calculator 2+2=, a new Notepad note with a welcome text; pass/fail per step.\n" +
+"selftest: Chrome opens x.com in a new tab (title must be X or contain x.com), Calculator 2+2=, a new Notepad document from an empty unique temp file; pass/fail per step.\n" +
 "There is no on/off here: use Turn on / Turn off in the tray icon.";
 
     class Req
@@ -106,6 +113,7 @@ static class Gbd
                     else if (k == "--max-width" && i + 1 < a.Count) b.Raw("maxWidth", Num(a[++i]));
                     else if (k == "--format" && i + 1 < a.Count) b.Str("format", a[++i].ToLowerInvariant());
                     else if (k == "--quality" && i + 1 < a.Count) b.Raw("quality", Num(a[++i]));
+                    else if (k == "--rect" && i + 1 < a.Count) b.Raw("rect", Rect(a[++i]));
                     else throw Bad();
                 }
                 r.Route = "/screenshot"; r.Json = b.ToString(); return r;
@@ -150,6 +158,13 @@ static class Gbd
                     b.Raw("gapMs", Num(a[gi + 1]));
                     a.RemoveRange(gi, 2);
                 }
+                int hi = a.IndexOf("--hwnd");
+                if (hi >= 0)
+                {
+                    if (hi + 1 >= a.Count) throw Bad();
+                    b.Raw("hwnd", Num(a[hi + 1]));
+                    a.RemoveRange(hi, 2);
+                }
                 if (a.Count == 0) throw Bad();
                 b.Str("text", string.Join(" ", a.ToArray()));
             }
@@ -177,6 +192,30 @@ static class Gbd
                     else throw Bad();
                 }
                 r.Route = "/scroll"; r.Json = b.ToString(); return r;
+            case "drag":
+            {
+                if (a.Count < 4) throw Bad();
+                b.Raw("x1", Num(a[0])); b.Raw("y1", Num(a[1])); b.Raw("x2", Num(a[2])); b.Raw("y2", Num(a[3]));
+                int ms = 400;
+                for (int i = 4; i < a.Count; i++)
+                {
+                    if (a[i] == "--ms" && i + 1 < a.Count) { ms = int.Parse(Num(a[++i])); b.Raw("ms", ms.ToString()); }
+                    else throw Bad();
+                }
+                r.Route = "/drag"; r.Json = b.ToString(); r.TimeoutMs = Math.Max(0, ms) + 15000; return r;
+            }
+            case "ui":
+            case "invoke":
+                for (int i = 0; i < a.Count; i++)
+                {
+                    string k = a[i];
+                    if (k == "--hwnd" && i + 1 < a.Count) b.Raw("hwnd", Num(a[++i]));
+                    else if (k == "--name" && i + 1 < a.Count) b.Str("name", a[++i]);
+                    else if (cmd == "ui" && k == "--depth" && i + 1 < a.Count) b.Raw("depth", Num(a[++i]));
+                    else throw Bad();
+                }
+                if (cmd == "invoke" && !b.Has("name")) throw Bad();
+                r.Route = "/" + cmd; r.Json = b.ToString(); return r;
             case "wait":
             {
                 int wait = 5000;
@@ -204,6 +243,14 @@ static class Gbd
                 r.Route = "/batch"; r.TimeoutMs = 200000; r.Json = BatchJson(a); return r;
         }
         return null;
+    }
+
+    // "x,y,w,h" (integers) to {"x":..,"y":..,"width":..,"height":..}
+    static string Rect(string s)
+    {
+        string[] p = s.Split(',');
+        if (p.Length != 4) throw Bad();
+        return "{\"x\":" + Num(p[0].Trim()) + ",\"y\":" + Num(p[1].Trim()) + ",\"width\":" + Num(p[2].Trim()) + ",\"height\":" + Num(p[3].Trim()) + "}";
     }
 
     static string Num(string s)

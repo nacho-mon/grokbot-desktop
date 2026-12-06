@@ -302,6 +302,30 @@ public static class DeskctlNative {
         return w;
     }
 
+    // 1.2.8: real mouse-move input (absolute over the virtual desktop), not only SetCursorPos, so
+    // apps that follow the hover from input events (Chromium/Electron) see the cursor arrive.
+    // A final SetCursorPos snaps to the exact pixel (the 0-65535 scale rounds).
+    public static bool MoveAbs(int x, int y) {
+        int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77), vw = GetSystemMetrics(78), vh = GetSystemMetrics(79);
+        if (vw < 2 || vh < 2) return SetCursorPos(x, y);
+        x = Math.Max(vx, Math.Min(vx + vw - 1, x));
+        y = Math.Max(vy, Math.Min(vy + vh - 1, y));
+        INPUT i = Mouse(0x0001 | 0x8000 | 0x4000, 0);
+        i.mi.dx = (int)(((long)(x - vx) * 65535 + (vw - 1) / 2) / (vw - 1));
+        i.mi.dy = (int)(((long)(y - vy) * 65535 + (vh - 1) / 2) / (vh - 1));
+        INPUT[] a = new INPUT[] { i };
+        bool ok = SendInput(1, a, Marshal.SizeOf(typeof(INPUT))) == 1;
+        SetCursorPos(x, y);
+        return ok;
+    }
+
+    // Top-level window under the cursor (for reporting where a scroll or drag lands).
+    public static WindowInfo UnderCursor() {
+        POINT p;
+        if (!GetCursorPos(out p)) return null;
+        return Describe(RootOf(WindowFromPoint(p)));
+    }
+
     public static IntPtr RootOf(IntPtr h) {
         if (h == IntPtr.Zero) return h;
         IntPtr r = GetAncestor(h, 2);
@@ -431,14 +455,23 @@ function Invoke-DeskctlScreenshot {
         if ($null -ne (Get-DeskctlBodyValue $Body 'quality')) { $quality = [int](Get-DeskctlBodyValue $Body 'quality') }
         $maxWidth = Get-DeskctlBodyValue $Body 'maxWidth'
         if ($null -eq $maxWidth -and -not $full) { $maxWidth = 1280 }
+        $rectArg = Get-DeskctlBodyValue $Body 'rect'
         $autoWindow = $false
-        if (-not $full -and $null -eq $monitor -and $null -eq $windowArg -and $null -eq $hwndArg) {
+        if (-not $full -and $null -eq $monitor -and $null -eq $windowArg -and $null -eq $hwndArg -and $null -eq $rectArg) {
             $windowArg = 'active'
             $autoWindow = $true
         }
         $windowInfo = $null
         $rect = $null
-        if ($null -ne $windowArg -or $null -ne $hwndArg) {
+        if ($null -ne $rectArg) {
+            # 1.2.8: region in virtual-screen pixels, clipped to the screen. JPG by default.
+            $want = [Drawing.Rectangle]::new([int](Get-DeskctlBodyValue $rectArg 'x'), [int](Get-DeskctlBodyValue $rectArg 'y'), [int](Get-DeskctlBodyValue $rectArg 'width'), [int](Get-DeskctlBodyValue $rectArg 'height'))
+            $rect = [Drawing.Rectangle]::Intersect($want, [Windows.Forms.SystemInformation]::VirtualScreen)
+            if ($rect.Width -le 0 -or $rect.Height -le 0) {
+                return New-DeskctlResult $false 'rect_offscreen' 'The region is outside the screen.' 400
+            }
+            $label = 'rect'
+        } elseif ($null -ne $windowArg -or $null -ne $hwndArg) {
             Initialize-DeskctlNative
             $h = if ($null -ne $hwndArg) { [IntPtr]([long]$hwndArg) } else { [DeskctlNative]::GetForegroundWindow() }
             $windowInfo = [DeskctlNative]::Describe($h)
@@ -549,7 +582,7 @@ function Invoke-DeskctlScreenshot {
         $State.LastShot = @{ X = $rect.X; Y = $rect.Y; Scale = $scale }
 
         $dpi = 96
-        if ($label -eq 'window') {
+        if ($label -eq 'window' -or $label -eq 'rect') {
             try { $dpi = [int][DeskctlNative]::DpiAt([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2)) } catch { }
         } elseif ($label -eq 'all') {
             if ($State.PrimaryDpi) { $dpi = [int]$State.PrimaryDpi }
@@ -628,20 +661,76 @@ function Invoke-DeskctlClick {
     return New-DeskctlResult $true $null $null 200 @{ x = $moved.Body.x; y = $moved.Body.y; button = [string]$button; double = ($times -eq 2) }
 }
 
+# 1.2.8: Chromium/Electron scroll whatever is under the cursor, and only after they have seen the
+# cursor arrive. So with x/y the cursor is moved with real input and given a moment to settle, and the
+# wheel goes out as one 120-unit notch per event (like a physical wheel), not one big delta.
 function Invoke-DeskctlScroll {
     param($Body, $State)
     $x = Get-DeskctlBodyValue $Body 'x'
     $y = Get-DeskctlBodyValue $Body 'y'
-    if ($null -ne $x -and $null -ne $y) {
-        $moved = Invoke-DeskctlMove $Body $State
-        if (-not $moved.Body.ok) { return $moved }
-    }
     Initialize-DeskctlNative
-    $delta = [int](-([int](Get-DeskctlBodyValue $Body 'dy')) * 120)
-    $arr = New-Object DeskctlNative+INPUT[] 1
-    $arr[0] = [DeskctlNative]::Mouse([uint32]0x0800, [BitConverter]::ToUInt32([BitConverter]::GetBytes($delta), 0))
-    Send-DeskctlInput $arr
-    return New-DeskctlResult $true $null $null 200 @{ dy = (Get-DeskctlBodyValue $Body 'dy') }
+    if ($null -ne $x -and $null -ne $y) {
+        $resolved = Resolve-DeskctlPoint $Body $State
+        if (-not $resolved.ok) { return $resolved.result }
+        [void][DeskctlNative]::MoveAbs($resolved.x, $resolved.y)
+        if (-not (Wait-DeskctlInterval $State 60)) { return New-DeskctlKillSwitchResult }
+    }
+    $dy = [int](Get-DeskctlBodyValue $Body 'dy')
+    $notches = [Math]::Abs($dy)
+    $delta = [uint32][BitConverter]::ToUInt32([BitConverter]::GetBytes([int](-[Math]::Sign($dy) * 120)), 0)
+    for ($i = 0; $i -lt $notches; $i++) {
+        if ($i -gt 0 -and -not (Wait-DeskctlInterval $State 12)) { return New-DeskctlKillSwitchResult }
+        $arr = New-Object DeskctlNative+INPUT[] 1
+        $arr[0] = [DeskctlNative]::Mouse([uint32]0x0800, $delta)
+        Send-DeskctlInput $arr
+    }
+    $data = @{ dy = $dy }
+    $under = [DeskctlNative]::UnderCursor()
+    if ($under) { $data.under = @{ hwnd = [string]$under.Hwnd; title = $under.Title } }
+    return New-DeskctlResult $true $null $null 200 $data
+}
+
+# 1.2.8: mouse down at (x1,y1), interpolated real moves over ms, mouse up at (x2,y2). The button is
+# always released, even if the kill switch goes off or SendInput fails half way.
+function Invoke-DeskctlDrag {
+    param($Body, $State)
+    Initialize-DeskctlNative
+    $x1 = [int](Get-DeskctlBodyValue $Body 'x1'); $y1 = [int](Get-DeskctlBodyValue $Body 'y1')
+    $x2 = [int](Get-DeskctlBodyValue $Body 'x2'); $y2 = [int](Get-DeskctlBodyValue $Body 'y2')
+    $ms = 400
+    if ($null -ne (Get-DeskctlBodyValue $Body 'ms')) { $ms = [int](Get-DeskctlBodyValue $Body 'ms') }
+    $steps = [Math]::Max(2, [Math]::Min(120, [int]($ms / 15)))
+    $stepMs = [int]($ms / $steps)
+    $down = $false
+    $result = $null
+    try {
+        [void][DeskctlNative]::MoveAbs($x1, $y1)
+        if (-not (Wait-DeskctlInterval $State 50)) { return New-DeskctlKillSwitchResult }
+        $arr = New-Object DeskctlNative+INPUT[] 1
+        $arr[0] = [DeskctlNative]::Mouse([uint32]0x0002, 0)
+        Send-DeskctlInput $arr
+        $down = $true
+        if (-not (Wait-DeskctlInterval $State 50)) { return New-DeskctlKillSwitchResult }
+        for ($i = 1; $i -le $steps; $i++) {
+            $px = [int][Math]::Round($x1 + ($x2 - $x1) * $i / $steps)
+            $py = [int][Math]::Round($y1 + ($y2 - $y1) * $i / $steps)
+            [void][DeskctlNative]::MoveAbs($px, $py)
+            if (-not (Wait-DeskctlInterval $State $stepMs)) { return New-DeskctlKillSwitchResult }
+        }
+        if (-not (Wait-DeskctlInterval $State 40)) { return New-DeskctlKillSwitchResult }
+        $result = New-DeskctlResult $true $null $null 200 @{ x1 = $x1; y1 = $y1; x2 = $x2; y2 = $y2; ms = $ms; steps = $steps }
+    } finally {
+        if ($down) {
+            $arr = New-Object DeskctlNative+INPUT[] 1
+            $arr[0] = [DeskctlNative]::Mouse([uint32]0x0004, 0)
+            try { Send-DeskctlInput $arr } catch { }
+        }
+    }
+    if ($result) {
+        $under = [DeskctlNative]::UnderCursor()
+        if ($under) { $result.Body.under = @{ hwnd = [string]$under.Hwnd; title = $under.Title } }
+    }
+    return $result
 }
 
 # Clipboard helpers for type --paste. Text only: non-text clipboard content is left alone
@@ -667,6 +756,15 @@ function Invoke-DeskctlType {
     Initialize-DeskctlNative
     $released = [DeskctlNative]::ReleaseModifiers()
     $expect = [DeskctlNative]::GetForegroundWindow().ToInt64()
+    $require = Get-DeskctlBodyValue $Body 'hwnd'
+    if ($require) {
+        if ($expect -ne [long]$require) {
+            return New-DeskctlResult $false 'not_in_front' 'The required window is not in the foreground; nothing was typed.' 409 @{ characters = 0 }
+        }
+    }
+    if ($expect -eq 0) {
+        return New-DeskctlResult $false 'not_in_front' 'No foreground window; nothing was typed.' 409 @{ characters = 0 }
+    }
 
     if ([bool](Get-DeskctlBodyValue $Body 'paste')) {
         Add-Type -AssemblyName System.Windows.Forms
@@ -898,10 +996,12 @@ function Invoke-DeskctlLaunch {
             }
         }
     } else {
-        $startArgs = @{ FilePath = $path; PassThru = $true; ErrorAction = 'Stop' }
-        if (-not [string]::IsNullOrWhiteSpace($argText)) { $startArgs.ArgumentList = $argText }
         try {
-            $proc = Start-Process @startArgs
+            $psi = New-Object Diagnostics.ProcessStartInfo
+            $psi.FileName = $path
+            if (-not [string]::IsNullOrWhiteSpace($argText)) { $psi.Arguments = $argText }
+            $psi.UseShellExecute = $true
+            $proc = [Diagnostics.Process]::Start($psi)
             $method = 'start-process'
         } catch {
             $firstError = Get-DeskctlErrorText $_
@@ -1121,7 +1221,7 @@ function ConvertTo-DeskctlOpenPlan {
     if ($url) {
         $hostName = ''
         try { $hostName = ([Uri]$url).Host.ToLowerInvariant() -replace '^www\.', '' } catch { }
-        return @{ Kind = 'url'; Path = 'chrome'; Args = ('"' + $url.Replace('"', '%22') + '"'); Procs = @('chrome'); Class = $null; Browser = $true; Title = $title; Url = $url; Host = $hostName }
+        return @{ Kind = 'url'; Path = 'chrome'; Args = ('--new-tab ' + $url.Replace('"', '%22')); Procs = @('chrome'); Class = $null; Browser = $true; Title = $title; Url = $url; Host = $hostName }
     }
     $alias = $script:DeskctlOpenAliases[($t.ToLowerInvariant() -replace '\.exe$', '')]
     if ($alias) {
@@ -1144,9 +1244,10 @@ function Test-DeskctlOpenMatch {
 
 # open: launch + bring to front + read the window title back. No screenshot, no clicks and no
 # real keystrokes: focus uses an F24 tap (unlocks the foreground lock), SetForegroundWindow,
-# a thread-input attach to the foreground thread, SetForegroundWindow and a TOPMOST toggle. URLs: done as soon as a Chrome window is in front with the host in its title
-# or a changed title; if Chrome was already showing that page, done after ~1.5 s. Shortcuts for
-# an app that is already open: reuse its window after 2.5 s. The tray switch is checked every 50 ms.
+# a thread-input attach to the foreground thread, SetForegroundWindow and a TOPMOST toggle. URLs go
+# to Chrome with --new-tab and succeed only when the tab title matches the host (x.com also accepts
+# a title of "X"). Shortcuts for an app that is already open: reuse its window after 2.5 s. The tray
+# switch is checked every 50 ms.
 function Invoke-DeskctlOpen {
     param($Body, $State)
     Initialize-DeskctlNative
@@ -1202,21 +1303,33 @@ function Invoke-DeskctlOpen {
         if ($fg -and -not [DeskctlNative]::IsWindowVisible([IntPtr]([long]$fg.Hwnd))) { $fg = $null }
         if ($fg -and (Test-DeskctlOpenMatch $plan $fg)) {
             $isNew = -not $before.ContainsKey([string]$fg.Hwnd)
-            if ($hostLabel -and $fg.Title.IndexOf($hostLabel, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $found = $fg; $how = 'host'; break }
-            if ($isNew) { $found = $fg; $how = 'new'; break }
-            if ($fg.Hwnd -ne $fgBefore -or $fg.Title -ne $fgBeforeTitle) { $found = $fg; $how = 'changed'; break }
-            if ($elapsed -ge $reuseAfter -and ($plan.Procs -or $plan.Title)) { $found = $fg; $how = 'reused'; break }
+            if ($plan.Kind -eq 'url' -and $plan.Host) {
+                if (Test-DeskctlUrlTabTitle $fg.Title $plan.Host) { $found = $fg; $how = 'host'; break }
+            } else {
+                if ($hostLabel -and $fg.Title.IndexOf($hostLabel, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $found = $fg; $how = 'host'; break }
+                if ($isNew) { $found = $fg; $how = 'new'; break }
+                if ($fg.Hwnd -ne $fgBefore -or $fg.Title -ne $fgBeforeTitle) { $found = $fg; $how = 'changed'; break }
+                if ($elapsed -ge $reuseAfter -and ($plan.Procs -or $plan.Title)) { $found = $fg; $how = 'reused'; break }
+            }
         }
         if ($elapsed -ge $nextScan) {
             $nextScan = $elapsed + 200
             $best = $null
             foreach ($w in [DeskctlNative]::ListWindows()) {
                 if (-not (Test-DeskctlOpenMatch $plan $w)) { continue }
+                if ($plan.Kind -eq 'url' -and $plan.Host) {
+                    if (Test-DeskctlUrlTabTitle $w.Title $plan.Host) {
+                        $found = $w
+                        $how = $(if (-not $before.ContainsKey([string]$w.Hwnd)) { 'new' } else { 'host' })
+                        break
+                    }
+                    continue
+                }
                 if (-not $before.ContainsKey([string]$w.Hwnd)) { $found = $w; $how = 'new'; break }
                 if ($null -eq $best -or ($best.Minimized -and -not $w.Minimized)) { $best = $w }
             }
             if ($found) { break }
-            if ($elapsed -ge $reuseAfter -and $best -and ($plan.Procs -or $plan.Title)) { $found = $best; $how = 'reused'; break }
+            if ($plan.Kind -ne 'url' -and $elapsed -ge $reuseAfter -and $best -and ($plan.Procs -or $plan.Title)) { $found = $best; $how = 'reused'; break }
         }
         if ($elapsed -ge $timeout) { break }
         if (-not (Wait-DeskctlInterval $State 50)) { return New-DeskctlKillSwitchResult }
@@ -1224,6 +1337,9 @@ function Invoke-DeskctlOpen {
     if ($null -eq $found) {
         $data = @{ pid = $res.Body.pid; method = $res.Body.method; elapsedMs = [int]$sw.ElapsedMilliseconds }
         foreach ($k in $base.Keys) { $data[$k] = $base[$k] }
+        if ($plan.Kind -eq 'url' -and $plan.Host) {
+            return New-DeskctlResult $false 'url_title_unverified' "Opened the URL but no tab title matched '$($plan.Host)' in time." 408 $data
+        }
         return New-DeskctlResult $false 'no_window' "Opened '$target' but no matching window came up. Pass --wait <title> or take a screenshot." 408 $data
     }
 
@@ -1386,6 +1502,53 @@ function Invoke-DeskctlOpenInternal {
     return New-DeskctlResult $true $null $null 200 $data
 }
 
+# Browser tab title without the " - Google Chrome" (or Edge/Brave) suffix.
+function Get-DeskctlBrowserPageTitle {
+    param([string]$Title)
+    if ([string]::IsNullOrWhiteSpace($Title)) { return '' }
+    $core = $Title.Trim()
+    foreach ($suffix in @(' - Google Chrome', ' - Chrome', ' - Microsoft Edge', ' - Edge', ' - Brave', ' — Google Chrome')) {
+        if ($core.Length -gt $suffix.Length -and $core.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase)) {
+            return $core.Substring(0, $core.Length - $suffix.Length).Trim()
+        }
+    }
+    return $core
+}
+
+# x.com's tab title is often just "X", not "x.com".
+function Test-DeskctlXTabTitle {
+    param([string]$Title)
+    if ([string]::IsNullOrWhiteSpace($Title)) { return $false }
+    if ($Title.IndexOf('x.com', [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    $core = Get-DeskctlBrowserPageTitle $Title
+    if ($core.IndexOf('x.com', [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    # Notification badges: "(1) X" or "(12) X / Home"
+    if ($core -match '^\(\d+\)\s*(.*)$') { $core = $Matches[1].Trim() }
+    if ($core -eq 'X') { return $true }
+    if ($core.StartsWith('X ') -or $core.StartsWith('X/') -or $core.StartsWith('X-') -or $core.StartsWith('X|') -or $core.StartsWith('X(')) { return $true }
+    return $false
+}
+
+# True when a browser tab title belongs to $HostName (e.g. github.com, x.com).
+function Test-DeskctlUrlTabTitle {
+    param([string]$Title, [string]$HostName)
+    if ([string]::IsNullOrWhiteSpace($Title)) { return $false }
+    $hostName = [string]$HostName
+    if ($hostName -eq 'x.com' -or $hostName -eq 'twitter.com') { return (Test-DeskctlXTabTitle $Title) }
+    if ($hostName -and $Title.IndexOf($hostName, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    $core = Get-DeskctlBrowserPageTitle $Title
+    if ($hostName -and $core.IndexOf($hostName, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    $first = ($hostName -split '\.')[0]
+    if ($first -and $first.Length -ge 4 -and $core.IndexOf($first, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    return $false
+}
+
+function Test-DeskctlTitleContains {
+    param([string]$Title, [string]$Needle)
+    if ([string]::IsNullOrWhiteSpace($Title) -or [string]::IsNullOrWhiteSpace($Needle)) { return $false }
+    return ($Title.IndexOf($Needle, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+}
+
 # Post-install self test. Exact note text, LF line endings (typed as Enter).
 $script:DeskctlSelftestNote = @'
 WinDesk Bot was installed successfully!
@@ -1402,9 +1565,11 @@ You can close this note without saving.
 Made by @nachomon
 '@
 
-# selftest: Chrome on x.com, Calculator 2+2=, a NEW Notepad note with the welcome text.
-# Each step must pass before the next one runs; it stops at the first failure and never types
-# unless the expected window (by process and hwnd) is in front. Kill switch checked between steps.
+# selftest: Chrome on x.com in a NEW tab (title must be X or contain x.com),
+# Calculator 2+2=, a NEW Notepad document opened from an empty unique temp file
+# (so Windows 11 tabs cannot reuse an old document). Each step must pass before
+# the next one runs; it never pastes unless the expected hwnd is in front and the
+# title still contains the unique file name. Kill switch checked between steps.
 function Invoke-DeskctlSelftest {
     param($Body, $State)
     Initialize-DeskctlNative
@@ -1425,12 +1590,29 @@ function Invoke-DeskctlSelftest {
     }
     function Test-Front($Hwnd) { return ([DeskctlNative]::GetForegroundWindow().ToInt64() -eq [long]$Hwnd) }
 
-    # a. Chrome on x.com
+    # a. Chrome: open https://x.com in a NEW tab and wait until the title is X / x.com.
     if (-not (Test-DeskctlLive $State)) { return New-DeskctlKillSwitchResult }
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $r = (Invoke-DeskctlOpen @{ target = 'x.com' } $State).Body
-    $ok = [bool]($r.ok -and $r.foreground -and $r.process -eq 'chrome')
-    Add-Step 'chrome' $ok ([int]$sw.ElapsedMilliseconds) @{ hwnd = $r.hwnd; title = $r.title; match = $r.match } $(if (-not $ok) { [string]$(if ($r.error) { $r.error } else { 'not_in_front' }) })
+    $r = (Invoke-DeskctlOpen @{ target = 'https://x.com' } $State).Body
+    $ok = [bool]($r.ok -and $r.foreground -and $r.process -eq 'chrome' -and (Test-DeskctlXTabTitle $r.title))
+    $why = $null
+    $title = [string]$r.title
+    if (-not $ok -and $r.ok -and $r.process -eq 'chrome') {
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while ($wait.ElapsedMilliseconds -lt 8000) {
+            if (-not (Test-DeskctlLive $State)) { return New-DeskctlKillSwitchResult }
+            $fg = [DeskctlNative]::Describe([DeskctlNative]::GetForegroundWindow())
+            if ($fg -and (Get-DeskctlWindowProcessName $fg.Hwnd) -eq 'chrome') {
+                $title = $fg.Title
+                if (Test-DeskctlXTabTitle $title) { $ok = [bool]$r.foreground; if (-not $ok) { $ok = Test-Front $fg.Hwnd }; if ($ok) { break } }
+            }
+            if (-not (Wait-DeskctlInterval $State 200)) { return New-DeskctlKillSwitchResult }
+        }
+        if (-not (Test-DeskctlXTabTitle $title)) { $ok = $false; $why = 'chrome_not_verified' }
+    } elseif (-not $ok) {
+        $why = [string]$(if ($r.error) { $r.error } else { 'chrome_not_verified' })
+    }
+    Add-Step 'chrome' $ok ([int]$sw.ElapsedMilliseconds) @{ hwnd = $r.hwnd; title = $title; match = $r.match } $why
     if (-not $ok) { return (Done $false 'selftest_failed' 'Step chrome failed.') }
 
     # b. Calculator: Escape, then 2+2=
@@ -1452,7 +1634,7 @@ function Invoke-DeskctlSelftest {
             if (-not (Test-DeskctlLive $State)) { return New-DeskctlKillSwitchResult }
             if (-not (Test-Front $calc)) { $ok = $false; $why = 'not_in_front' }
             else {
-                $t = (Invoke-DeskctlType @{ text = '2+2=' } $State).Body
+                $t = (Invoke-DeskctlType @{ text = '2+2='; hwnd = $calc } $State).Body
                 if (-not $t.ok) { $ok = $false; $why = [string]$t.error }
             }
         }
@@ -1464,23 +1646,62 @@ function Invoke-DeskctlSelftest {
     Add-Step 'calculator' $ok ([int]$sw.ElapsedMilliseconds) @{ hwnd = $r.hwnd; title = $r.title; process = $r.process; screenshot = $(if ($shot) { $shot.path } else { $null }) } $why
     if (-not $ok) { return (Done $false 'selftest_failed' 'Step calculator failed.') }
 
-    # c. Notepad: must be a new window, or a new tab (same Notepad window whose title changed
-    # right after launch), never an existing or modified note.
+    # c. Notepad: create an empty unique temp file and open THAT path, so the tab
+    # title is language-independent and cannot be an old restored document.
     if (-not (Test-DeskctlLive $State)) { return New-DeskctlKillSwitchResult }
     $sw.Restart()
-    $r = (Invoke-DeskctlOpen @{ target = 'notepad' } $State).Body
-    # New tab = the same Notepad window now shows a different title than before the launch.
-    $fresh = [bool]($r.newWindow -or ($null -ne $r.titleBefore -and [string]$r.title -ne [string]$r.titleBefore))
-    $ok = [bool]($r.ok -and $r.foreground -and $r.process -eq 'notepad' -and $fresh -and -not ([string]$r.title).StartsWith('*'))
+    $dir = Join-Path $env:TEMP 'deskctl'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $noteName = 'welcome-{0}.txt' -f (Get-Date -Format 'yyyyMMddHHmmssfff')
+    $notePath = Join-Path $dir $noteName
     $why = $null
-    if (-not $ok) {
-        $why = if (-not $r.ok) { [string]$r.error } elseif ($r.process -ne 'notepad') { 'not_notepad' } elseif (-not $fresh) { 'not_a_new_note' } elseif (([string]$r.title).StartsWith('*')) { 'note_has_changes' } else { 'not_in_front' }
+    try {
+        $fs = [IO.File]::Open($notePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+        $fs.Close()
+    } catch {
+        Add-Step 'notepad' $false ([int]$sw.ElapsedMilliseconds) @{ path = $notePath } 'note_not_created'
+        return (Done $false 'selftest_failed' 'Step notepad failed; nothing was typed.')
     }
-    Add-Step 'notepad' $ok ([int]$sw.ElapsedMilliseconds) @{ hwnd = $r.hwnd; title = $r.title; newWindow = [bool]$r.newWindow; newTab = [bool](-not $r.newWindow -and $fresh) } $why
+    try {
+        [void](Start-Process -FilePath 'notepad.exe' -ArgumentList @($notePath) -PassThru -ErrorAction Stop)
+    } catch {
+        try {
+            [void](Start-DeskctlShellExecute 'notepad.exe' ('"' + $notePath.Replace('"', '') + '"'))
+        } catch {
+            Add-Step 'notepad' $false ([int]$sw.ElapsedMilliseconds) @{ path = $notePath } 'note_not_created'
+            return (Done $false 'selftest_failed' 'Step notepad failed; nothing was typed.')
+        }
+    }
+    $padWin = $null
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    while ($wait.ElapsedMilliseconds -lt 10000) {
+        if (-not (Test-DeskctlLive $State)) { return New-DeskctlKillSwitchResult }
+        foreach ($w in [DeskctlNative]::ListWindows()) {
+            if ($w.Cloaked) { continue }
+            if ((Get-DeskctlWindowProcessName $w.Hwnd) -ne 'notepad') { continue }
+            if (Test-DeskctlTitleContains $w.Title $noteName) { $padWin = $w; break }
+        }
+        if ($padWin) { break }
+        if (-not (Wait-DeskctlInterval $State 100)) { return New-DeskctlKillSwitchResult }
+    }
+    $ok = $false
+    $why = 'not_a_new_note'
+    if ($padWin) {
+        if (-not (Test-Front $padWin.Hwnd)) {
+            $f = Invoke-DeskctlFocusWindow $padWin $State -NoInput
+            if (-not $f.Body.ok) { $f = Invoke-DeskctlFocusWindow $padWin $State }
+        }
+        $padWin = [DeskctlNative]::Describe([IntPtr]([long]$padWin.Hwnd))
+        if ($padWin -and (Get-DeskctlWindowProcessName $padWin.Hwnd) -eq 'notepad' -and (Test-DeskctlTitleContains $padWin.Title $noteName) -and (Test-Front $padWin.Hwnd)) {
+            $ok = $true
+            $why = $null
+        } else { $why = 'note_title_mismatch' }
+    }
+    Add-Step 'notepad' $ok ([int]$sw.ElapsedMilliseconds) @{ hwnd = $(if ($padWin) { [string]$padWin.Hwnd } else { $null }); title = $(if ($padWin) { $padWin.Title } else { $null }); path = $notePath; fileName = $noteName } $why
     if (-not $ok) { return (Done $false 'selftest_failed' 'Step notepad failed; nothing was typed.') }
-    $pad = $r.hwnd
+    $pad = $padWin.Hwnd
 
-    # d. Type the welcome note.
+    # d. Paste only if the unique file name is still the foreground title.
     if (-not (Test-DeskctlLive $State)) { return New-DeskctlKillSwitchResult }
     $sw.Restart()
     $ok = $true
@@ -1488,36 +1709,279 @@ function Invoke-DeskctlSelftest {
     $shot = $null
     $typed = 0
     $clip = $null
-    if (-not (Test-Front $pad)) { $ok = $false; $why = 'not_in_front' }
+    $fg = [DeskctlNative]::Describe([DeskctlNative]::GetForegroundWindow())
+    $title = $(if ($fg) { $fg.Title } else { $null })
+    if (-not $fg -or [long]$fg.Hwnd -ne [long]$pad) { $ok = $false; $why = 'not_in_front' }
+    elseif (-not (Test-DeskctlTitleContains $title $noteName)) { $ok = $false; $why = 'note_title_mismatch' }
     else {
-        $t = (Invoke-DeskctlType @{ text = $note; paste = $true } $State).Body
+        $t = (Invoke-DeskctlType @{ text = $note; paste = $true; hwnd = $pad } $State).Body
         $typed = [int]$t.characters
         $clip = $t.clipboard
         if (-not $t.ok) { $ok = $false; $why = [string]$t.error }
     }
-    # Verify: Notepad titles an unsaved note with (a cut of) its first line.
-    $first = ($note -split "`n")[0]
-    $title = $null
     if ($ok) {
         $verify = [Diagnostics.Stopwatch]::StartNew()
         $verified = $false
         while ($verify.ElapsedMilliseconds -lt 2000) {
             $w = [DeskctlNative]::Describe([IntPtr]([long]$pad))
             if ($w) { $title = $w.Title }
-            if ($title) {
-                # Language-independent: "*<first line><sep><app name>", where sep is ' - ' or ': '
-                # (e.g. ': Bloc de notas'). Win11 Notepad cuts the first line with no ellipsis.
-                $core = $title.TrimStart('*')
-                $cut = [Math]::Max($core.LastIndexOf(' - '), $core.LastIndexOf(': '))
-                if ($cut -ge 0) { $core = $core.Substring(0, $cut) }
-                if ($core.Length -ge 20 -and $first.StartsWith($core, [StringComparison]::Ordinal)) { $verified = $true; break }
-            }
+            if ((Test-Front $pad) -and (Test-DeskctlTitleContains $title $noteName)) { $verified = $true; break }
             if (-not (Wait-DeskctlInterval $State 100)) { return New-DeskctlKillSwitchResult }
         }
         if (-not $verified) { $ok = $false; $why = 'note_not_verified' }
         $shot = (Invoke-DeskctlScreenshot @{} $State).Body
     }
-    Add-Step 'note' $ok ([int]$sw.ElapsedMilliseconds) @{ hwnd = $pad; method = 'paste'; characters = $typed; total = $note.Length; title = $title; expectedTitleStart = $first; clipboard = $clip; screenshot = $(if ($shot) { $shot.path } else { $null }) } $why
+    Add-Step 'note' $ok ([int]$sw.ElapsedMilliseconds) @{ hwnd = [string]$pad; method = 'paste'; characters = $typed; total = $note.Length; title = $title; expectedTitle = $noteName; path = $notePath; clipboard = $clip; screenshot = $(if ($shot) { $shot.path } else { $null }) } $why
     if (-not $ok) { return (Done $false 'selftest_failed' 'Step note failed.') }
     return (Done $true $null $null)
+}
+
+
+# ---- 1.2.8: UI Automation (ui, invoke) ------------------------------------------------------
+# Read-only tree plus one click-like action. Never reads control values (ValuePattern/Text), so
+# text typed in a field, password boxes included, is not exposed; only Name, type, id and bounds.
+$script:DeskctlUiaReady = $false
+$script:DeskctlUiaTreeMaxNodes = 300
+$script:DeskctlUiaFindMaxNodes = 3000
+$script:DeskctlUiaFindMaxDepth = 12
+$script:DeskctlUiaBudgetMs = 8000
+$script:DeskctlUiaPatternWaitMs = 3000
+
+function Initialize-DeskctlUia {
+    if ($script:DeskctlUiaReady) { return }
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    $script:DeskctlUiaReady = $true
+}
+
+# The window to inspect: --hwnd, or the one in front.
+function Get-DeskctlUiaWindow {
+    param($Body)
+    Initialize-DeskctlNative
+    Initialize-DeskctlUia
+    $hwndArg = Get-DeskctlBodyValue $Body 'hwnd'
+    $h = if ($null -ne $hwndArg) { [IntPtr]([long]$hwndArg) } else { [DeskctlNative]::GetForegroundWindow() }
+    $w = [DeskctlNative]::Describe($h)
+    if ($null -eq $w) { return @{ error = (New-DeskctlResult $false 'window_not_found' 'Window not found.' 404) } }
+    if ($w.Minimized) { return @{ error = (New-DeskctlResult $false 'window_minimized' 'The window is minimized.' 400) } }
+    return @{ hwnd = $h; window = $w; element = [Windows.Automation.AutomationElement]::FromHandle($h) }
+}
+
+function ConvertTo-DeskctlUiaInfo {
+    param($Element)
+    try {
+        $c = $Element.Current
+        $r = $c.BoundingRectangle
+        $rect = $null
+        if (-not $r.IsEmpty -and -not [double]::IsInfinity($r.X) -and -not [double]::IsInfinity($r.Width)) {
+            $rect = [ordered]@{ x = [int]$r.X; y = [int]$r.Y; width = [int]$r.Width; height = [int]$r.Height }
+        }
+        $name = [string]$c.Name
+        if ($name.Length -gt 200) { $name = $name.Substring(0, 200) }
+        return [ordered]@{
+            name         = $name
+            controlType  = ([string]$c.ControlType.ProgrammaticName -replace '^ControlType\.', '')
+            automationId = [string]$c.AutomationId
+            rect         = $rect
+            isEnabled    = [bool]$c.IsEnabled
+        }
+    } catch {
+        return $null
+    }
+}
+
+# Breadth-first walk of the control view, capped by nodes, depth and time; the kill switch is
+# checked while walking. Without $Filter every visited element is recorded with its parent index
+# (a flat list is a tree and survives the JSON depth limit). With $Filter only elements whose Name
+# contains it are recorded (no parent).
+function Get-DeskctlUiaNodes {
+    param($State, $Root, [int]$MaxDepth, [int]$MaxNodes, [string]$Filter, [int]$MaxResults = 1000000)
+    $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $items = New-Object Collections.ArrayList
+    $visited = 0
+    $truncated = $false
+    $killed = $false
+    $queue = New-Object Collections.Generic.Queue[object]
+    $rootIdx = -1
+    if (-not $Filter) {
+        $rootInfo = ConvertTo-DeskctlUiaInfo $Root
+        if ($rootInfo) {
+            [void]$items.Add(@{ el = $Root; info = $rootInfo; depth = 0; parent = -1 })
+            $rootIdx = 0
+        }
+    }
+    $queue.Enqueue(@{ el = $Root; depth = 0; idx = $rootIdx })
+    :walk while ($queue.Count -gt 0) {
+        $cur = $queue.Dequeue()
+        if ($cur.depth -ge $MaxDepth) { continue }
+        try { $child = $walker.GetFirstChild($cur.el) } catch { $child = $null }
+        while ($null -ne $child) {
+            if (($visited % 20) -eq 0 -and -not (Test-DeskctlLive $State)) { $killed = $true; break walk }
+            if ($visited -ge $MaxNodes -or $sw.ElapsedMilliseconds -gt $script:DeskctlUiaBudgetMs) { $truncated = $true; break walk }
+            $info = ConvertTo-DeskctlUiaInfo $child
+            if ($info) {
+                $visited++
+                $idx = -1
+                if (-not $Filter) {
+                    $idx = $items.Add(@{ el = $child; info = $info; depth = ($cur.depth + 1); parent = $cur.idx })
+                } elseif ($info.name.IndexOf($Filter, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    [void]$items.Add(@{ el = $child; info = $info; depth = ($cur.depth + 1); parent = -1 })
+                    if ($items.Count -ge $MaxResults) { break walk }
+                }
+                $queue.Enqueue(@{ el = $child; depth = ($cur.depth + 1); idx = $idx })
+            }
+            try { $child = $walker.GetNextSibling($child) } catch { $child = $null }
+        }
+    }
+    return @{ items = $items; visited = $visited; truncated = $truncated; killed = $killed }
+}
+
+function Invoke-DeskctlUi {
+    param($Body, $State)
+    try {
+        $win = Get-DeskctlUiaWindow $Body
+        if ($win.error) { return $win.error }
+        $depth = 4
+        if ($null -ne (Get-DeskctlBodyValue $Body 'depth')) { $depth = [int](Get-DeskctlBodyValue $Body 'depth') }
+        $filter = [string](Get-DeskctlBodyValue $Body 'name')
+        $walk = Get-DeskctlUiaNodes $State $win.element $depth $script:DeskctlUiaTreeMaxNodes $filter
+        if ($walk.killed) { return New-DeskctlKillSwitchResult }
+        $nodes = New-Object Collections.ArrayList
+        $i = 0
+        foreach ($it in $walk.items) {
+            $n = [ordered]@{ i = $i; depth = $it.depth }
+            if (-not $filter) { $n.parent = $it.parent }
+            foreach ($k in $it.info.Keys) { $n[$k] = $it.info[$k] }
+            [void]$nodes.Add($n)
+            $i++
+        }
+        return New-DeskctlResult $true $null $null 200 @{
+            hwnd      = [string]$win.window.Hwnd
+            title     = $win.window.Title
+            count     = $nodes.Count
+            truncated = [bool]$walk.truncated
+            maxNodes  = $script:DeskctlUiaTreeMaxNodes
+            maxDepth  = $depth
+            nodes     = $nodes
+        }
+    } catch {
+        return New-DeskctlResult $false 'ui_failed' $_.Exception.Message 500
+    }
+}
+
+# Runs an UIA pattern action off the server thread: some apps block Invoke until a modal dialog
+# they open is closed, and the tray (kill switch) must stay responsive. The worker starts first
+# and waits at a gate; the switch is checked, and only then is the gate opened, so turning the
+# switch off while the worker starts up cancels the action. Once the gate is open the action is
+# already under way (like a click already sent) and cannot be recalled. If the app has not
+# returned after DeskctlUiaPatternWaitMs the call is reported as pending and left to finish.
+function Invoke-DeskctlUiaPattern {
+    param($State, $Element, [string]$Kind)
+    $script = {
+        param($el, $kind, $gate)
+        Add-Type -AssemblyName UIAutomationClient
+        Add-Type -AssemblyName UIAutomationTypes
+        $gate.ready = $true
+        while ($null -eq $gate.go) { Start-Sleep -Milliseconds 5 }
+        if ($gate.go -ne 'run') { return }
+        switch ($kind) {
+            'invoke' { $el.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }
+            'toggle' { $el.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle() }
+            'select' { $el.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
+        }
+    }
+    $gate = [hashtable]::Synchronized(@{ ready = $false; go = $null })
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($script).AddArgument($Element).AddArgument($Kind).AddArgument($gate)
+    $async = $ps.BeginInvoke()
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $gate.ready) {
+        if ($async.IsCompleted -or $sw.ElapsedMilliseconds -gt $script:DeskctlUiaPatternWaitMs) {
+            $gate.go = 'abort'
+            return @{ error = 'The UI Automation worker did not start.' }
+        }
+        if (-not (Wait-DeskctlInterval $State 10)) { $gate.go = 'abort'; return @{ killed = $true } }
+    }
+    if (-not (Test-DeskctlLive $State)) { $gate.go = 'abort'; return @{ killed = $true } }
+    $gate.go = 'run'
+    $sw.Restart()
+    while (-not $async.IsCompleted) {
+        if ($sw.ElapsedMilliseconds -gt $script:DeskctlUiaPatternWaitMs) { return @{ pending = $true } }
+        if (-not (Wait-DeskctlInterval $State 25)) { return @{ killed = $true; started = $true } }
+    }
+    $err = $null
+    try { [void]$ps.EndInvoke($async) } catch { $err = $_.Exception.Message }
+    if (-not $err -and $ps.HadErrors) { $err = [string]$ps.Streams.Error[0] }
+    $ps.Dispose()
+    if ($err) { return @{ error = $err } }
+    return @{ done = $true }
+}
+
+function Invoke-DeskctlInvoke {
+    param($Body, $State)
+    try {
+        $win = Get-DeskctlUiaWindow $Body
+        if ($win.error) { return $win.error }
+        $name = ([string](Get-DeskctlBodyValue $Body 'name')).Trim()
+        $walk = Get-DeskctlUiaNodes $State $win.element $script:DeskctlUiaFindMaxDepth $script:DeskctlUiaFindMaxNodes $name 50
+        if ($walk.killed) { return New-DeskctlKillSwitchResult }
+        if ($walk.items.Count -eq 0) {
+            return New-DeskctlResult $false 'control_not_found' 'No control with that name in the window.' 404 @{ truncated = [bool]$walk.truncated }
+        }
+        # Enabled controls only; exact name before partial, on-screen before off-screen.
+        $best = $null
+        $bestScore = -1
+        foreach ($it in $walk.items) {
+            if (-not $it.info.isEnabled) { continue }
+            $score = 0
+            if ([string]::Equals($it.info.name.Trim(), $name, [StringComparison]::OrdinalIgnoreCase)) { $score += 2 }
+            if ($it.info.rect) { $score += 1 }
+            if ($score -gt $bestScore) { $best = $it; $bestScore = $score }
+        }
+        if (-not $best) {
+            return New-DeskctlResult $false 'control_disabled' 'The control exists but is disabled.' 400
+        }
+        $el = $best.el
+        $method = $null
+        $pat = $null
+        if ($el.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) { $method = 'invoke' }
+        elseif ($el.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pat)) { $method = 'toggle' }
+        elseif ($el.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) { $method = 'select' }
+        $data = @{
+            name        = $best.info.name
+            controlType = $best.info.controlType
+            matches     = $walk.items.Count
+            matchedBy   = $(if ($bestScore -ge 2) { 'exact' } else { 'contains' })
+        }
+        if ($method) {
+            if (-not (Test-DeskctlLive $State)) { return New-DeskctlKillSwitchResult }
+            $r = Invoke-DeskctlUiaPattern $State $el $method
+            if ($r.killed) { return New-DeskctlKillSwitchResult }
+            if ($r.error) { return New-DeskctlResult $false 'invoke_failed' $r.error 500 $data }
+            $data.method = $method
+            if ($r.pending) { $data.pending = $true }
+            return New-DeskctlResult $true $null $null 200 $data
+        }
+        # No pattern: click the center of its rectangle, only if the window is really on top there.
+        $rect = $best.info.rect
+        if (-not $rect -or $rect.width -le 0 -or $rect.height -le 0) {
+            return New-DeskctlResult $false 'no_pattern' 'The control has no click pattern and no on-screen position.' 400 $data
+        }
+        $cover = [DeskctlNative]::CheckCovered($win.hwnd)
+        if ($cover.Covered) {
+            return New-DeskctlResult $false 'window_covered' 'Another window covers the target window; bring it to the front first.' 400 $data
+        }
+        if (-not (Test-DeskctlLive $State)) { return New-DeskctlKillSwitchResult }
+        $cx = [int]($rect.x + $rect.width / 2)
+        $cy = [int]($rect.y + $rect.height / 2)
+        $clicked = Invoke-DeskctlClick @{ x = $cx; y = $cy } $State
+        if (-not $clicked.Body.ok) { return $clicked }
+        $data.method = 'click'
+        $data.x = $cx
+        $data.y = $cy
+        return New-DeskctlResult $true $null $null 200 $data
+    } catch {
+        return New-DeskctlResult $false 'invoke_failed' $_.Exception.Message 500
+    }
 }

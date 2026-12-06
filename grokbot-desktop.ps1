@@ -20,11 +20,14 @@ grokbot-desktop: controls the local desktop (127.0.0.1 only, token and tray kill
 
 Usage:
   grokbot-desktop status
-  grokbot-desktop screenshot [--full] [--monitor all|N | --window active | --hwnd <id>] [--max-width N] [--format png|jpg] [--quality 1-100]
+  grokbot-desktop screenshot [--full] [--monitor all|N | --window active | --hwnd <id> | --rect x,y,w,h] [--max-width N] [--format png|jpg] [--quality 1-100]
   grokbot-desktop move <x> <y> [--space screen|image]
   grokbot-desktop click <x> <y> [--button left|right|middle] [--double] [--space screen|image]
   grokbot-desktop scroll <dy> [--x N] [--y N]
-  grokbot-desktop type [--paste] <text>
+  grokbot-desktop drag <x1> <y1> <x2> <y2> [--ms N]
+  grokbot-desktop ui [--hwnd <id>] [--name <text>] [--depth N]
+  grokbot-desktop invoke --name <text> [--hwnd <id>]
+  grokbot-desktop type [--paste] [--hwnd <id>] <text>
   grokbot-desktop key <combo>
   grokbot-desktop windows
   grokbot-desktop focus <title> | --hwnd <id>
@@ -37,21 +40,25 @@ Usage:
   grokbot-desktop stop
   grokbot-desktop help
 
-batch: a JSON list of steps {"cmd":...} with cmd = screenshot, move, click, scroll, type, key,
+batch: a JSON list of steps {"cmd":...} with cmd = screenshot, move, click, scroll, drag, ui, invoke, type, key,
 windows, focus, wait, launch, open, selftest, foreground or sleep (ms). Runs everything in one call,
 in order, and stops at the first error. Max 100 steps; sleep up to 10000 ms; wait/launch up to 60000 ms.
 Example: [{"cmd":"open","target":"notepad"},{"cmd":"type","text":"hello"},{"cmd":"screenshot"}]
 Pause between steps: 120 ms by default here; change it with {"stepDelayMs":N,"steps":[...]} (0 = none).
 
 screenshot: light by default (active window, JPG quality 60, max 1280 px wide).
---full brings back the full capture (all monitors, PNG, real size).
+--full brings back the full capture (all monitors, PNG, real size). --rect x,y,w,h = only that screen region (JPG).
+scroll: dy is notches, -100 to 100 (positive = down); with --x --y the cursor is moved there first. The result says which window is under the cursor.
+drag: mouse down at x1,y1, moves to x2,y2 over --ms (default 400, max 10000), mouse up. The button is always released.
+ui: control tree of a window (default: the one in front) as a flat list (index, parent, depth, name, controlType, automationId, rect, isEnabled). Max 300 controls, depth 1-12 (default 4). --name keeps only controls whose name contains the text. Never reads control values.
+invoke: clicks the enabled control whose name matches (exact first, then partial): Invoke, Toggle or Select, or a click at the center of its rectangle if the window is on top.
 open: opens an app, URL or URI, brings it to the front and returns title and hwnd, no screenshot.
-URLs (https://... or x.com) open in Chrome as an argument: always a new tab.
+URLs (https://... or x.com) open in Chrome with --new-tab; the title must match the host (x.com also accepts "X").
 Shortcuts: chrome, edge, notepad, calc, paint, settings, explorer, word, excel (matched by process, not title).
 chrome://, edge:// and about: go to the browser: bring it forward, Ctrl+T, verify the new tab, type the URL.
 type: Unicode key events per character (any keyboard layout), Enter/Tab as real keys, 8 ms apart;
 --paste puts the text on the clipboard, presses Ctrl+V and restores the clipboard text (best for long text).
-Held modifiers are released first; it stops if the foreground window changes. selftest: Chrome x.com, Calculator 2+2=, a new Notepad note.
+Held modifiers are released first; it stops if the foreground window changes. Optional --hwnd: types nothing if that window is not in front. selftest: Chrome x.com in a new tab (title X or x.com), Calculator 2+2=, a new Notepad document from an empty unique temp file.
 
 Fast client (no PowerShell start-up): gbd.exe / gbd.cmd in the same folder. See gbd help.
 

@@ -1,12 +1,12 @@
 ﻿#requires -Version 5.1
-$script:DeskctlVersion = '1.2.6'
+$script:DeskctlVersion = '1.2.8'
 $script:DeskctlBatchMaxSteps = 100
 $script:DeskctlBatchMaxMs = 120000
 $script:DeskctlSleepMaxMs = 10000
 $script:DeskctlWaitMaxMs = 60000
 $script:DeskctlStepDelayDefaultMs = 120
 $script:DeskctlStepDelayMaxMs = 5000
-$script:DeskctlBatchCommands = @('screenshot', 'move', 'click', 'scroll', 'type', 'key', 'windows', 'focus', 'wait', 'launch', 'foreground', 'sleep', 'open', 'selftest')
+$script:DeskctlBatchCommands = @('screenshot', 'move', 'click', 'scroll', 'type', 'key', 'windows', 'focus', 'wait', 'launch', 'foreground', 'sleep', 'open', 'selftest', 'drag', 'ui', 'invoke')
 
 function New-DeskctlResult {
     param(
@@ -125,6 +125,7 @@ function Test-DeskctlCommandArgs {
     $reuseAfterMs = Get-DeskctlProperty $Body 'reuseAfterMs'
     $ms = Get-DeskctlProperty $Body 'ms'
     $target = Get-DeskctlProperty $Body 'target'
+    $rectArg = Get-DeskctlProperty $Body 'rect'
 
     switch ($Path) {
         '/screenshot' {
@@ -152,6 +153,16 @@ function Test-DeskctlCommandArgs {
             if (($null -ne $window -and $null -ne $hwnd) -or (($null -ne $window -or $null -ne $hwnd) -and $null -ne $monitor)) {
                 return New-DeskctlResult $false 'invalid_args' 'Use only one of monitor, window or hwnd.' 400
             }
+            if ($null -ne $rectArg) {
+                $rx = Get-DeskctlProperty $rectArg 'x'; $ry = Get-DeskctlProperty $rectArg 'y'
+                $rw = Get-DeskctlProperty $rectArg 'width'; $rh = Get-DeskctlProperty $rectArg 'height'
+                if ($rectArg -is [string] -or $rectArg -is [ValueType] -or -not (Test-DeskctlRange $rx -100000 100000) -or -not (Test-DeskctlRange $ry -100000 100000) -or -not (Test-DeskctlRange $rw 1 100000) -or -not (Test-DeskctlRange $rh 1 100000)) {
+                    return New-DeskctlResult $false 'invalid_args' 'rect needs integer x, y, width and height (width and height at least 1).' 400
+                }
+                if ($null -ne $monitor -or $null -ne $window -or $null -ne $hwnd -or (Get-DeskctlProperty $Body 'full') -eq $true) {
+                    return New-DeskctlResult $false 'invalid_args' 'Use rect without monitor, window, hwnd or full.' 400
+                }
+            }
         }
         '/move' {
             if (-not (Test-DeskctlInteger $x) -or -not (Test-DeskctlInteger $y) -or ($null -ne $space -and $space -notin @('screen', 'image'))) {
@@ -166,8 +177,8 @@ function Test-DeskctlCommandArgs {
         '/scroll' {
             $hasX = $null -ne $x
             $hasY = $null -ne $y
-            if (-not (Test-DeskctlInteger $dy) -or ($hasX -xor $hasY) -or ($hasX -and -not (Test-DeskctlInteger $x)) -or ($hasY -and -not (Test-DeskctlInteger $y))) {
-                return New-DeskctlResult $false 'invalid_args' 'Invalid dy or optional x/y.' 400
+            if (-not (Test-DeskctlRange $dy -100 100) -or ($hasX -xor $hasY) -or ($hasX -and -not (Test-DeskctlInteger $x)) -or ($hasY -and -not (Test-DeskctlInteger $y))) {
+                return New-DeskctlResult $false 'invalid_args' 'dy must be an integer from -100 to 100, with optional x and y together.' 400
             }
         }
         '/type' {
@@ -183,6 +194,41 @@ function Test-DeskctlCommandArgs {
             $gapMs = Get-DeskctlProperty $Body 'gapMs'
             if ($null -ne $gapMs -and -not (Test-DeskctlRange $gapMs 0 50)) {
                 return New-DeskctlResult $false 'invalid_args' 'gapMs must be 0 to 50.' 400
+            }
+            if ($null -ne $hwnd -and (-not (Test-DeskctlLong $hwnd) -or [long]$hwnd -le 0)) {
+                return New-DeskctlResult $false 'invalid_args' 'Invalid hwnd.' 400
+            }
+        }
+        '/drag' {
+            foreach ($coord in @('x1', 'y1', 'x2', 'y2')) {
+                if (-not (Test-DeskctlRange (Get-DeskctlProperty $Body $coord) -100000 100000)) {
+                    return New-DeskctlResult $false 'invalid_args' 'drag needs integer x1, y1, x2 and y2.' 400
+                }
+            }
+            if ($null -ne $ms -and -not (Test-DeskctlRange $ms 0 10000)) {
+                return New-DeskctlResult $false 'invalid_args' 'ms must be 0 to 10000.' 400
+            }
+        }
+        '/ui' {
+            if ($null -ne $hwnd -and (-not (Test-DeskctlLong $hwnd) -or [long]$hwnd -le 0)) {
+                return New-DeskctlResult $false 'invalid_args' 'Invalid hwnd.' 400
+            }
+            $uiName = Get-DeskctlProperty $Body 'name'
+            if ($null -ne $uiName -and ($uiName -isnot [string] -or $uiName.Length -gt 512)) {
+                return New-DeskctlResult $false 'invalid_args' 'name must be a string (max 512).' 400
+            }
+            $uiDepth = Get-DeskctlProperty $Body 'depth'
+            if ($null -ne $uiDepth -and -not (Test-DeskctlRange $uiDepth 1 12)) {
+                return New-DeskctlResult $false 'invalid_args' 'depth must be 1 to 12.' 400
+            }
+        }
+        '/invoke' {
+            if ($null -ne $hwnd -and (-not (Test-DeskctlLong $hwnd) -or [long]$hwnd -le 0)) {
+                return New-DeskctlResult $false 'invalid_args' 'Invalid hwnd.' 400
+            }
+            $invName = Get-DeskctlProperty $Body 'name'
+            if ($null -eq $invName -or $invName -isnot [string] -or [string]::IsNullOrWhiteSpace($invName) -or $invName.Length -gt 512) {
+                return New-DeskctlResult $false 'invalid_args' 'name must be a non-empty string (max 512).' 400
             }
         }
         '/key' {
@@ -255,6 +301,9 @@ function Invoke-DeskctlCommand {
         '/move'       { return Invoke-DeskctlMove $Body $State }
         '/click'      { return Invoke-DeskctlClick $Body $State }
         '/scroll'     { return Invoke-DeskctlScroll $Body $State }
+        '/drag'       { return Invoke-DeskctlDrag $Body $State }
+        '/ui'         { return Invoke-DeskctlUi $Body $State }
+        '/invoke'     { return Invoke-DeskctlInvoke $Body $State }
         '/type'       { return Invoke-DeskctlType $Body $State }
         '/key'        { return Invoke-DeskctlKey $Body $State }
         '/windows'    { return Invoke-DeskctlWindows $State }
@@ -387,11 +436,11 @@ function Resolve-DeskctlRoute {
             monitors       = $State.Monitors
             killSwitch     = $(if ($Enabled) { 'on' } else { 'off' })
             platform       = $(if ($NativeAvailable) { 'windows' } else { 'linux' })
-            features       = @('batch', 'wait', 'launch', 'foreground', 'screenshot-jpg', 'screenshot-window', 'step-delay', 'cloak-aware', 'uri-launch', 'open', 'light-screenshot', 'fast-client', 'open-by-process', 'no-input-open', 'f24-unlock', 'attach-foreground', 'native-type', 'selftest', 'unicode-type', 'paste')
+            features       = @('batch', 'wait', 'launch', 'foreground', 'screenshot-jpg', 'screenshot-window', 'step-delay', 'cloak-aware', 'uri-launch', 'open', 'light-screenshot', 'fast-client', 'open-by-process', 'no-input-open', 'f24-unlock', 'attach-foreground', 'native-type', 'selftest', 'unicode-type', 'paste', 'drag', 'ui-automation', 'screenshot-rect', 'scroll-notches')
         }
     }
 
-    $post = @('/screenshot', '/move', '/click', '/scroll', '/type', '/key', '/focus', '/batch', '/wait', '/launch', '/open', '/selftest')
+    $post = @('/screenshot', '/move', '/click', '/scroll', '/type', '/key', '/focus', '/batch', '/wait', '/launch', '/open', '/selftest', '/drag', '/ui', '/invoke')
     $get  = @('/windows', '/foreground')
     $known = $post + $get
     if ($Path -in $known -and (( $Method -eq 'POST' -and $Path -notin $post) -or ($Method -eq 'GET' -and $Path -notin $get) -or ($Method -notin @('GET', 'POST')))) {

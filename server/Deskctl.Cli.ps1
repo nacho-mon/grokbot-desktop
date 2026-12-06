@@ -27,6 +27,11 @@ function ConvertFrom-DeskctlCliArguments {
                 elseif ($a[$i] -eq '--window' -and ($i + 1) -lt $a.Count) { $body.window = $a[++$i].ToLowerInvariant() }
                 elseif ($a[$i] -eq '--hwnd' -and ($i + 1) -lt $a.Count) { $body.hwnd = $a[++$i] }
                 elseif ($a[$i] -eq '--full') { $body.full = $true }
+                elseif ($a[$i] -eq '--rect' -and ($i + 1) -lt $a.Count) {
+                    $rp = @($a[++$i] -split ',')
+                    if ($rp.Count -ne 4) { return @{ Command = 'usage' } }
+                    $body.rect = @{ x = $rp[0].Trim(); y = $rp[1].Trim(); width = $rp[2].Trim(); height = $rp[3].Trim() }
+                }
                 else { return @{ Command = 'usage' } }
             }
             return @{ Command = 'request'; Route = '/screenshot'; Method = 'POST'; Body = $body }
@@ -61,12 +66,48 @@ function ConvertFrom-DeskctlCliArguments {
             }
             return @{ Command = 'request'; Route = '/scroll'; Method = 'POST'; Body = $body }
         }
-        'type' {
-            if ($a.Count -lt 1) { return @{ Command = 'usage' } }
+        'drag' {
+            if ($a.Count -lt 4) { return @{ Command = 'usage' } }
+            $body = @{ x1 = $a[0]; y1 = $a[1]; x2 = $a[2]; y2 = $a[3] }
+            $wait = 400
+            for ($i = 4; $i -lt $a.Count; $i++) {
+                if ($a[$i] -eq '--ms' -and ($i + 1) -lt $a.Count) { $body.ms = $a[++$i] }
+                else { return @{ Command = 'usage' } }
+            }
+            if ($body.ms -match '^\d{1,5}$') { $wait = [int]$body.ms }
+            return @{ Command = 'request'; Route = '/drag'; Method = 'POST'; Body = $body; TimeoutMs = ($wait + 15000) }
+        }
+        'ui' {
             $body = @{}
-            if ($a[0] -eq '--paste') { $body.paste = $true; $a = @($a | Select-Object -Skip 1) }
-            if ($a.Count -lt 1) { return @{ Command = 'usage' } }
-            $body.text = ($a -join ' ')
+            for ($i = 0; $i -lt $a.Count; $i++) {
+                if ($a[$i] -eq '--hwnd' -and ($i + 1) -lt $a.Count) { $body.hwnd = $a[++$i] }
+                elseif ($a[$i] -eq '--name' -and ($i + 1) -lt $a.Count) { $body.name = $a[++$i] }
+                elseif ($a[$i] -eq '--depth' -and ($i + 1) -lt $a.Count) { $body.depth = $a[++$i] }
+                else { return @{ Command = 'usage' } }
+            }
+            return @{ Command = 'request'; Route = '/ui'; Method = 'POST'; Body = $body }
+        }
+        'invoke' {
+            $body = @{}
+            for ($i = 0; $i -lt $a.Count; $i++) {
+                if ($a[$i] -eq '--hwnd' -and ($i + 1) -lt $a.Count) { $body.hwnd = $a[++$i] }
+                elseif ($a[$i] -eq '--name' -and ($i + 1) -lt $a.Count) { $body.name = $a[++$i] }
+                else { return @{ Command = 'usage' } }
+            }
+            if (-not $body.ContainsKey('name')) { return @{ Command = 'usage' } }
+            return @{ Command = 'request'; Route = '/invoke'; Method = 'POST'; Body = $body }
+        }
+        'type' {
+            $body = @{}
+            $textParts = @()
+            for ($i = 0; $i -lt $a.Count; $i++) {
+                if ($a[$i] -eq '--paste') { $body.paste = $true }
+                elseif ($a[$i] -eq '--gap' -and ($i + 1) -lt $a.Count) { $body.gapMs = $a[++$i] }
+                elseif ($a[$i] -eq '--hwnd' -and ($i + 1) -lt $a.Count) { $body.hwnd = $a[++$i] }
+                else { $textParts += $a[$i] }
+            }
+            if ($textParts.Count -lt 1) { return @{ Command = 'usage' } }
+            $body.text = ($textParts -join ' ')
             return @{ Command = 'request'; Route = '/type'; Method = 'POST'; Body = $body; TimeoutMs = 120000 }
         }
         'key' {
